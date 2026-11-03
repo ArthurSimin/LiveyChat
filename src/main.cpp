@@ -1,10 +1,13 @@
 #include <Geode/Geode.hpp>
 
 #include <Geode/loader/SettingV3.hpp>
+#include <Geode/loader/GameEvent.hpp>
 #include <Geode/ui/OverlayManager.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
 #include <arc/time/Sleep.hpp>
+#include <curl/curl.h>
+#include <curl/websockets.h>
 
 #include <Geode/binding/GJGameLevel.hpp>
 #include <Geode/binding/LevelInfoLayer.hpp>
@@ -15,13 +18,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <regex>
+#include <memory>
+#include <cctype>
+#include <condition_variable>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
@@ -177,9 +189,14 @@ struct FetchResult {
 
 // A snapshot of config read on the main thread, consumed by network coroutines.
 struct Config {
+    std::string provider;
     std::string videoId;
     std::string chatId;
     std::string apiKey;
+    std::string twitchChannel;
+    std::string twitchUsername;
+    std::string twitchOAuthToken;
+    std::string kickChannel;
     double pollInterval;
 };
 
@@ -264,11 +281,441 @@ static std::vector<Token> tokenizeMessage(std::string const& text) {
 
 Config readConfig() {
     Config c;
+    c.provider     = Mod::get()->getSettingValue<std::string>("provider");
     c.videoId      = Mod::get()->getSettingValue<std::string>("video-id");
     c.chatId       = Mod::get()->getSettingValue<std::string>("chat-id");
     c.apiKey       = Mod::get()->getSettingValue<std::string>("api-key");
+    c.twitchChannel = Mod::get()->getSettingValue<std::string>("twitch-channel");
+    c.twitchUsername = Mod::get()->getSettingValue<std::string>("twitch-username");
+    c.twitchOAuthToken = Mod::get()->getSettingValue<std::string>("twitch-oauth-token");
+    c.kickChannel  = Mod::get()->getSettingValue<std::string>("kick-channel");
     c.pollInterval = Mod::get()->getSettingValue<double>("poll-interval");
     return c;
+}
+
+static std::string trim(std::string value) {
+    auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+static std::string normalizeTwitchLogin(std::string value) {
+    value = trim(std::move(value));
+    if (!value.empty() && (value.front() == '#' || value.front() == '@'))
+        value.erase(0, 1);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+static bool isValidTwitchLogin(std::string const& value) {
+    return !value.empty() && value.size() <= 25 && std::all_of(value.begin(), value.end(),
+        [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+}
+
+static bool isValidKickSlug(std::string const& value) {
+    return !value.empty() && std::all_of(value.begin(), value.end(),
+        [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; });
+}
+
+static std::string normalizeTwitchToken(std::string value) {
+    value = trim(std::move(value));
+    if (value.starts_with("oauth:")) value.erase(0, 6);
+    return value;
+}
+
+static bool containsIrcControlLineBreak(std::string const& value) {
+    return std::any_of(value.begin(), value.end(), [](unsigned char c) {
+        return c <= 0x20 || c == 0x7f;
+    });
+}
+
+static std::string jsonString(matjson::Value const& value, std::string const& key,
+                              std::string fallback = {}) {
+    if (value.isObject() && value.contains(key))
+        return value[key].asString().unwrapOr(std::move(fallback));
+    return fallback;
+}
+
+static std::string jsonId(matjson::Value const& value, std::string const& key) {
+    if (!value.isObject() || !value.contains(key)) return {};
+    auto const& field = value[key];
+    if (auto text = field.asString()) return text.unwrap();
+    if (auto number = field.asInt()) return fmt::to_string(number.unwrap());
+    return {};
+}
+
+// Decode the small escape set used by IRCv3 tag values.
+static std::string unescapeIrcTag(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] != '\\' || i + 1 >= value.size()) {
+            out.push_back(value[i]);
+            continue;
+        }
+        switch (value[++i]) {
+            case 's': out.push_back(' '); break;
+            case ':': out.push_back(';'); break;
+            case '\\': out.push_back('\\'); break;
+            case 'r': out.push_back('\r'); break;
+            case 'n': out.push_back('\n'); break;
+            default: out.push_back(value[i]); break;
+        }
+    }
+    return out;
+}
+
+static void parseTwitchLine(std::string line, std::vector<ChatMessage>& messages,
+                            std::vector<std::string>& replies, bool& authenticated,
+                            bool& authenticationFailed, bool& reconnectRequested) {
+    std::unordered_map<std::string, std::string> tags;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+
+    if (!line.empty() && line.front() == '@') {
+        auto end = line.find(' ');
+        if (end == std::string::npos) return;
+        std::string_view rawTags(line.data() + 1, end - 1);
+        size_t pos = 0;
+        while (pos <= rawTags.size()) {
+            auto next = rawTags.find(';', pos);
+            auto tag = rawTags.substr(pos, next == std::string_view::npos ? rawTags.size() - pos : next - pos);
+            auto equal = tag.find('=');
+            tags[std::string(tag.substr(0, equal))] = equal == std::string_view::npos
+                ? std::string{} : unescapeIrcTag(tag.substr(equal + 1));
+            if (next == std::string_view::npos) break;
+            pos = next + 1;
+        }
+        line.erase(0, end + 1);
+    }
+
+    std::string author;
+    if (!line.empty() && line.front() == ':') {
+        auto end = line.find(' ');
+        if (end == std::string::npos) return;
+        auto prefix = line.substr(1, end - 1);
+        auto bang = prefix.find('!');
+        author = prefix.substr(0, bang);
+        line.erase(0, end + 1);
+    }
+
+    auto commandEnd = line.find(' ');
+    auto command = line.substr(0, commandEnd);
+    auto rest = commandEnd == std::string::npos ? std::string{} : line.substr(commandEnd + 1);
+    if (command == "PING") {
+        auto pingPayload = rest.find(':');
+        replies.push_back("PONG " + (pingPayload == std::string::npos ? rest : rest.substr(pingPayload)) + "\r\n");
+        return;
+    }
+    if (command == "001") {
+        authenticated = true;
+        return;
+    }
+    if (command == "NOTICE" &&
+        (rest.find("Login authentication failed") != std::string::npos ||
+         rest.find("Improperly formatted auth") != std::string::npos)) {
+        authenticationFailed = true;
+        return;
+    }
+    if (command == "RECONNECT") {
+        reconnectRequested = true;
+        return;
+    }
+    if (command != "PRIVMSG") return;
+    auto trailing = rest.find(" :");
+    if (trailing == std::string::npos) return;
+
+    ChatMessage message;
+    if (auto it = tags.find("id"); it != tags.end()) message.id = it->second;
+    if (auto it = tags.find("display-name"); it != tags.end() && !it->second.empty()) author = it->second;
+    message.author = author.empty() ? "Viewer" : author;
+    message.text = rest.substr(trailing + 2);
+    if (auto it = tags.find("tmi-sent-ts"); it != tags.end()) message.publishedAt = it->second;
+    if (!message.text.empty()) messages.push_back(std::move(message));
+}
+
+static void parseTwitchFrame(std::string const& frame, std::vector<ChatMessage>& messages,
+                             std::vector<std::string>& replies, bool& authenticated,
+                             bool& authenticationFailed, bool& reconnectRequested) {
+    size_t start = 0;
+    while (start < frame.size()) {
+        auto end = frame.find('\n', start);
+        auto line = frame.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        parseTwitchLine(std::move(line), messages, replies, authenticated,
+                        authenticationFailed, reconnectRequested);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+}
+
+static std::vector<ChatMessage> parseKickFrame(std::string const& frame) {
+    std::vector<ChatMessage> messages;
+    auto parsed = matjson::parse(frame);
+    if (!parsed || !parsed.unwrap().isObject()) return messages;
+    auto root = parsed.unwrap();
+    auto event = jsonString(root, "event");
+    if (event == "pusher:ping") {
+        // Kick uses the same application-level Pusher ping/pong protocol.
+        // The socket response is sent by the caller after parsing.
+        return messages;
+    }
+    if (event != "App\\Events\\ChatMessageEvent" &&
+        event != "App\\Events\\ChatMessageSentEvent" &&
+        event != "ChatMessageEvent" && event != "ChatMessageSentEvent") return messages;
+
+    matjson::Value payload;
+    if (root.contains("data")) {
+        auto const& data = root["data"];
+        if (auto json = data.asString()) {
+            auto inner = matjson::parse(json.unwrap());
+            if (inner) payload = inner.unwrap();
+        } else if (data.isObject()) {
+            payload = data;
+        }
+    }
+    if (!payload.isObject()) return messages;
+
+    auto sender = payload.contains("sender") ? payload["sender"] : matjson::Value::object();
+    ChatMessage message;
+    message.id = jsonId(payload, "id");
+    if (message.id.empty()) message.id = jsonId(payload, "message_id");
+    message.author = jsonString(sender, "username", "Viewer");
+    message.text = jsonString(payload, "content");
+    message.publishedAt = jsonString(payload, "created_at");
+    if (!message.text.empty()) messages.push_back(std::move(message));
+    return messages;
+}
+
+struct StreamEvent {
+    std::vector<ChatMessage> messages;
+    std::string status;
+    bool authenticationFailed = false;
+    bool reconnectRequested = false;
+};
+
+struct StreamConnection {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> finished{false};
+    std::mutex eventsMutex;
+    std::condition_variable eventsChanged;
+    std::deque<StreamEvent> events;
+    std::string provider;
+    std::string channel;
+    std::string username;
+    std::string oauthToken;
+    CURL* curl = nullptr;
+    std::mutex curlMutex;
+};
+
+static void queueStreamEvent(std::shared_ptr<StreamConnection> const& connection,
+                             StreamEvent event) {
+    std::lock_guard lock(connection->eventsMutex);
+    connection->events.push_back(std::move(event));
+    connection->eventsChanged.notify_one();
+}
+
+static bool sendWebSocketText(StreamConnection& connection, std::string const& message) {
+    size_t offset = 0;
+    auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (offset < message.size() && !connection.stop.load(std::memory_order_relaxed)) {
+        std::lock_guard curlLock(connection.curlMutex);
+        if (!connection.curl) return false;
+        size_t sent = 0;
+        auto result = curl_ws_send(connection.curl, message.data() + offset, message.size() - offset,
+                                   &sent, 0, CURLWS_TEXT);
+        offset += sent;
+        if (result == CURLE_AGAIN) {
+            if (std::chrono::steady_clock::now() >= retryDeadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        if (result != CURLE_OK) return false;
+    }
+    return offset == message.size();
+}
+
+static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
+    static std::once_flag curlInitFlag;
+    static CURLcode curlInitResult = CURLE_FAILED_INIT;
+    std::call_once(curlInitFlag, [] {
+        curlInitResult = curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+
+    auto finish = [&] {
+        connection->finished.store(true, std::memory_order_release);
+    };
+    if (curlInitResult != CURLE_OK) {
+        queueStreamEvent(connection, {{}, "Unable to initialize the chat network connection."});
+        finish();
+        return;
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        queueStreamEvent(connection, {{}, "Unable to initialize the chat network connection."});
+        finish();
+        return;
+    }
+    {
+        std::lock_guard curlLock(connection->curlMutex);
+        connection->curl = curl;
+    }
+
+    std::string url;
+    curl_slist* headers = nullptr;
+    if (connection->provider == "twitch") {
+        url = "wss://irc-ws.chat.twitch.tv:443";
+    } else {
+        url = "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0-rc2&flash=false";
+        headers = curl_slist_append(headers, "Origin: https://kick.com");
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 20000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+    if (headers) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+    auto result = curl_easy_perform(curl);
+    if (headers) curl_slist_free_all(headers);
+    if (result != CURLE_OK || connection->stop.load(std::memory_order_relaxed)) {
+        if (!connection->stop.load(std::memory_order_relaxed))
+            queueStreamEvent(connection, {{}, fmt::format("{} chat connection failed; reconnecting...",
+                connection->provider == "twitch" ? "Twitch" : "KICK")});
+        {
+            std::lock_guard curlLock(connection->curlMutex);
+            connection->curl = nullptr;
+        }
+        curl_easy_cleanup(curl);
+        finish();
+        return;
+    }
+
+    if (connection->provider == "twitch") {
+        bool sent = sendWebSocketText(*connection, "CAP REQ :twitch.tv/tags twitch.tv/commands\r\n") &&
+            sendWebSocketText(*connection, "PASS oauth:" + connection->oauthToken + "\r\n") &&
+            sendWebSocketText(*connection, "NICK " + connection->username + "\r\n") &&
+            sendWebSocketText(*connection, "JOIN #" + connection->channel + "\r\n");
+        if (!sent && !connection->stop.load(std::memory_order_relaxed)) {
+            queueStreamEvent(connection, {{}, "Twitch chat connection failed; reconnecting..."});
+            {
+                std::lock_guard curlLock(connection->curlMutex);
+                connection->curl = nullptr;
+            }
+            curl_easy_cleanup(curl);
+            finish();
+            return;
+        }
+        queueStreamEvent(connection, {{}, "Authenticating to Twitch chat..."});
+    } else {
+        queueStreamEvent(connection, {{}, "Connected to KICK; joining chat..."});
+    }
+
+    std::string partialMessage;
+    int textFrameType = 0;
+    std::array<char, 8192> buffer{};
+    bool reconnectRequested = false;
+    while (!connection->stop.load(std::memory_order_relaxed) && !reconnectRequested) {
+        size_t received = 0;
+        const curl_ws_frame* frameInfo = nullptr;
+        {
+            std::lock_guard curlLock(connection->curlMutex);
+            if (!connection->curl) break;
+            result = curl_ws_recv(connection->curl, buffer.data(), buffer.size(), &received, &frameInfo);
+        }
+        if (result == CURLE_AGAIN) {
+            std::unique_lock eventLock(connection->eventsMutex);
+            connection->eventsChanged.wait_for(eventLock, std::chrono::milliseconds(20), [&] {
+                return connection->stop.load(std::memory_order_relaxed);
+            });
+            continue;
+        }
+        if (result != CURLE_OK || !frameInfo) break;
+        if (frameInfo->flags & CURLWS_CLOSE) break;
+        if (frameInfo->flags & (CURLWS_PING | CURLWS_PONG)) continue;
+
+        if (frameInfo->flags & CURLWS_TEXT) {
+            textFrameType = CURLWS_TEXT;
+        } else if (frameInfo->flags & CURLWS_BINARY) {
+            textFrameType = CURLWS_BINARY;
+        }
+        if (textFrameType == CURLWS_TEXT) {
+            partialMessage.append(buffer.data(), received);
+            if (frameInfo->bytesleft != 0 || (frameInfo->flags & CURLWS_CONT)) continue;
+        } else {
+            partialMessage.clear();
+            textFrameType = 0;
+            continue;
+        }
+
+        StreamEvent event;
+        if (connection->provider == "twitch") {
+            bool authenticated = false;
+            bool authenticationFailed = false;
+            std::vector<std::string> replies;
+            parseTwitchFrame(partialMessage, event.messages, replies, authenticated,
+                             authenticationFailed, reconnectRequested);
+            if (authenticated) event.status = "Connected to Twitch chat.";
+            if (authenticationFailed) {
+                event.status = "Twitch authentication failed; check login and chat:read token.";
+                event.authenticationFailed = true;
+            }
+            for (auto const& reply : replies) {
+                if (!sendWebSocketText(*connection, reply)) {
+                    reconnectRequested = true;
+                    break;
+                }
+            }
+        } else {
+            auto parsed = matjson::parse(partialMessage);
+            if (parsed && parsed.unwrap().isObject()) {
+                auto root = parsed.unwrap();
+                auto name = jsonString(root, "event");
+                if (name == "pusher:connection_established") {
+                    auto subscribe = fmt::format(
+                        R"({{"event":"pusher:subscribe","data":{{"auth":"","channel":"chatrooms.{}.v2"}}}})",
+                        connection->channel);
+                    if (!sendWebSocketText(*connection, subscribe))
+                        reconnectRequested = true;
+                    event.status = "Connected to KICK; joining chat...";
+                } else if (name == "pusher_internal:subscription_succeeded") {
+                    event.status = "Connected to KICK chat.";
+                } else if (name == "pusher:ping") {
+                    if (!sendWebSocketText(*connection, R"({"event":"pusher:pong","data":{}})"))
+                        reconnectRequested = true;
+                } else if (name == "pusher:error") {
+                    event.status = "KICK chat subscription failed; reconnecting...";
+                    reconnectRequested = true;
+                } else {
+                    event.messages = parseKickFrame(partialMessage);
+                }
+            }
+        }
+
+        if (!event.status.empty() || !event.messages.empty() || event.authenticationFailed)
+            queueStreamEvent(connection, std::move(event));
+        if (reconnectRequested) {
+            connection->stop.store(true, std::memory_order_relaxed);
+            break;
+        }
+        partialMessage.clear();
+        textFrameType = 0;
+    }
+
+    if (!connection->stop.load(std::memory_order_relaxed)) {
+        queueStreamEvent(connection, {{}, fmt::format("{} chat disconnected; reconnecting...",
+            connection->provider == "twitch" ? "Twitch" : "KICK"), false, reconnectRequested});
+    }
+    {
+        std::lock_guard curlLock(connection->curlMutex);
+        connection->curl = nullptr;
+    }
+    curl_easy_cleanup(curl);
+    finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +818,40 @@ static arc::Future<Result<std::string, std::string>> resolveChatId(Config const&
     if (!id)
         co_return Err("Failed to read the live chat id.");
     co_return Ok(id.unwrap());
+}
+
+static arc::Future<Result<int64_t, std::string>> resolveKickChatroom(Config const& cfg) {
+    auto channel = trim(cfg.kickChannel);
+    if (channel.empty())
+        co_return Err("Not configured: set a KICK Channel slug.");
+    if (!isValidKickSlug(channel))
+        co_return Err("KICK Channel must be a valid channel slug.");
+
+    auto url = fmt::format("https://kick.com/api/v2/channels/{}", channel);
+    web::WebRequest req;
+    auto res = co_await req.header("Origin", "https://kick.com")
+        .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .timeout(std::chrono::seconds(20))
+        .get(url);
+    if (!res.ok())
+        co_return Err(fmt::format("KICK channel lookup failed (HTTP {}).", res.code()));
+
+    auto parsed = matjson::parse(res.string().unwrapOr("{}"));
+    if (!parsed || !parsed.unwrap().isObject())
+        co_return Err("Invalid JSON from KICK channel lookup.");
+
+    auto root = parsed.unwrap();
+    if (!root.contains("chatroom") || !root["chatroom"].isObject())
+        co_return Err("KICK did not return a chatroom for that channel.");
+
+    auto id = jsonId(root["chatroom"], "id");
+    if (id.empty())
+        co_return Err("KICK did not return a valid chatroom ID.");
+    try {
+        auto chatroomId = std::stoll(id);
+        if (chatroomId > 0) co_return Ok(chatroomId);
+    } catch (...) {}
+    co_return Err("KICK returned an invalid chatroom ID.");
 }
 
 static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
@@ -563,6 +1044,8 @@ public:
     static LiveyChatOverlay* create();
     static LiveyChatOverlay* get() { return m_instance; }
 
+    ~LiveyChatOverlay() override;
+
     void applyEnabled(bool on);
     void applyOpacity();
     void applyPosition();
@@ -583,6 +1066,9 @@ private:
     void startPolling();
     void stopPolling();
     arc::Future<void> pollLoop();
+    void connectStreamSocket(Config const& cfg, int64_t kickChatroomId = 0);
+    void closeStreamSocket();
+    void processStreamEvents();
 
     // Rendering ------------------------------------------------------------
     void handleFetchResult(FetchResult const& f);
@@ -652,11 +1138,25 @@ private:
     LevelManagerDelegate* m_prevManagerDelegate = nullptr;
 
     arc::TaskHandle<void> m_pollTask;
+    std::shared_ptr<StreamConnection> m_streamConnection;
+    std::string m_streamProvider;
+    std::string m_streamChannel;
+    std::string m_lastKickChannel;
+    std::string m_twitchUsername;
+    std::string m_twitchOAuthToken;
+    std::chrono::steady_clock::time_point m_streamRetryAt{};
+    bool m_streamPausedForAuthError = false;
+    bool m_streamNeedsReconnect = false;
 
     static LiveyChatOverlay* m_instance;
 };
 
 LiveyChatOverlay* LiveyChatOverlay::m_instance = nullptr;
+
+LiveyChatOverlay::~LiveyChatOverlay() {
+    this->stopPolling();
+    if (m_instance == this) m_instance = nullptr;
+}
 
 LiveyChatOverlay* LiveyChatOverlay::create() {
     auto ret = new LiveyChatOverlay();
@@ -701,10 +1201,114 @@ bool LiveyChatOverlay::init() {
     return true;
 }
 
+void LiveyChatOverlay::connectStreamSocket(Config const& cfg, int64_t kickChatroomId) {
+    this->closeStreamSocket();
+    m_streamProvider = cfg.provider;
+
+    std::string url;
+    if (cfg.provider == "twitch") {
+        m_streamChannel = normalizeTwitchLogin(cfg.twitchChannel);
+        m_twitchUsername = normalizeTwitchLogin(cfg.twitchUsername);
+        m_twitchOAuthToken = normalizeTwitchToken(cfg.twitchOAuthToken);
+        if (m_streamChannel.empty() || m_twitchUsername.empty() || m_twitchOAuthToken.empty()) {
+            this->setStatus("Twitch setup required: channel, login, and chat:read token.");
+            return;
+        }
+        if (!isValidTwitchLogin(m_streamChannel) || !isValidTwitchLogin(m_twitchUsername)) {
+            this->setStatus("Twitch channel and login must be valid Twitch login names.");
+            return;
+        }
+        if (containsIrcControlLineBreak(m_streamChannel) ||
+            containsIrcControlLineBreak(m_twitchUsername) ||
+            containsIrcControlLineBreak(m_twitchOAuthToken)) {
+            this->setStatus("Twitch settings cannot contain whitespace or control characters.");
+            return;
+        }
+    } else if (cfg.provider == "kick") {
+        auto channel = trim(cfg.kickChannel);
+        if (!isValidKickSlug(channel)) {
+            this->setStatus("Not configured: set a valid KICK Channel slug.");
+            return;
+        }
+        if (kickChatroomId <= 0) {
+            this->setStatus("KICK channel lookup failed.");
+            return;
+        }
+        m_streamChannel = fmt::to_string(kickChatroomId);
+    } else {
+        return;
+    }
+
+    auto connection = std::make_shared<StreamConnection>();
+    connection->provider = cfg.provider;
+    connection->channel = m_streamChannel;
+    connection->username = m_twitchUsername;
+    connection->oauthToken = m_twitchOAuthToken;
+    m_streamConnection = connection;
+    async::runtime().spawnBlocking<void>([connection = std::move(connection)] {
+        try {
+            runStreamConnection(connection);
+        } catch (std::exception const& error) {
+            queueStreamEvent(connection, {{}, fmt::format("Chat connection failed: {}", error.what())});
+            connection->finished.store(true, std::memory_order_release);
+        } catch (...) {
+            queueStreamEvent(connection, {{}, "Chat connection failed unexpectedly."});
+            connection->finished.store(true, std::memory_order_release);
+        }
+    });
+    this->setStatus(fmt::format("Connecting to {} chat...", cfg.provider == "twitch" ? "Twitch" : "KICK"));
+}
+
+void LiveyChatOverlay::closeStreamSocket() {
+    if (m_streamConnection)
+        m_streamConnection->stop.store(true, std::memory_order_relaxed);
+    m_streamConnection.reset();
+}
+
+void LiveyChatOverlay::processStreamEvents() {
+    auto connection = m_streamConnection;
+    if (!connection) return;
+
+    std::deque<StreamEvent> events;
+    {
+        std::lock_guard lock(connection->eventsMutex);
+        events.swap(connection->events);
+    }
+
+    for (auto& event : events) {
+        if (!event.status.empty()) this->setStatus(event.status);
+        if (event.authenticationFailed) {
+            m_streamPausedForAuthError = true;
+            m_streamNeedsReconnect = false;
+            this->closeStreamSocket();
+            continue;
+        }
+        if (event.reconnectRequested && !m_streamNeedsReconnect) {
+            m_streamNeedsReconnect = true;
+            m_streamRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+        if (!event.messages.empty()) {
+            FetchResult result;
+            result.newMessages = std::move(event.messages);
+            this->handleFetchResult(result);
+        }
+    }
+
+    if (connection->finished.load(std::memory_order_acquire) &&
+        m_streamConnection == connection && !m_streamPausedForAuthError) {
+        if (!m_streamNeedsReconnect) {
+            m_streamNeedsReconnect = true;
+            m_streamRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+    }
+}
+
 // --- Networking ------------------------------------------------------------
 
 void LiveyChatOverlay::startPolling() {
     this->stopPolling();
+    m_streamPausedForAuthError = false;
+    m_streamNeedsReconnect = true;
     auto self = this;
     m_pollTask = async::spawn([self]() -> arc::Future<void> {
         co_await self->pollLoop();
@@ -717,6 +1321,7 @@ void LiveyChatOverlay::stopPolling() {
         m_pollTask.abort();
         m_pollTask = {};
     }
+    this->closeStreamSocket();
 }
 
 arc::Future<void> LiveyChatOverlay::pollLoop() {
@@ -729,6 +1334,69 @@ arc::Future<void> LiveyChatOverlay::pollLoop() {
             auto cfg = co_await async::waitForMainThread<Config>([] { return readConfig(); });
             if (!cfg)
                 co_return;
+
+            if (cfg->provider == "twitch" || cfg->provider == "kick") {
+                co_await async::waitForMainThread<void>([this] {
+                    this->processStreamEvents();
+                });
+                auto reconnect = co_await async::waitForMainThread<bool>([this, cfg = *cfg] {
+                    if (m_streamPausedForAuthError) return false;
+                    bool mustConnect = m_streamNeedsReconnect ||
+                        cfg.provider != m_streamProvider ||
+                        (cfg.provider == "twitch" &&
+                             (normalizeTwitchLogin(cfg.twitchChannel) != m_streamChannel ||
+                             normalizeTwitchLogin(cfg.twitchUsername) != m_twitchUsername ||
+                             normalizeTwitchToken(cfg.twitchOAuthToken) != m_twitchOAuthToken)) ||
+                        (cfg.provider == "kick" &&
+                            trim(cfg.kickChannel) != m_lastKickChannel);
+                    if (mustConnect && std::chrono::steady_clock::now() < m_streamRetryAt)
+                        return false;
+                    if (!mustConnect && m_streamConnection &&
+                        !m_streamConnection->finished.load(std::memory_order_acquire))
+                        return false;
+                    return mustConnect;
+                });
+                if (!reconnect) {
+                    co_await arc::sleep(asp::Duration::fromMillis(250));
+                    continue;
+                }
+                if (*reconnect) {
+                    auto kickChatroomId = int64_t{0};
+                    if (cfg->provider == "kick") {
+                        auto resolved = co_await resolveKickChatroom(*cfg);
+                        if (!resolved) {
+                            auto status = resolved.unwrapErr();
+                            co_await async::waitForMainThread<void>([this, status = std::move(status)] {
+                                this->setStatus(status);
+                                this->closeStreamSocket();
+                                m_streamNeedsReconnect = false;
+                            });
+                            delay = std::max(cfg->pollInterval, 15.0);
+                            co_await arc::sleep(asp::Duration::fromMillis(static_cast<std::uint64_t>(delay * 1000.0)));
+                            co_await async::waitForMainThread<void>([this] {
+                                m_streamNeedsReconnect = true;
+                            });
+                            continue;
+                        }
+                        kickChatroomId = resolved.unwrap();
+                    }
+                    co_await async::waitForMainThread<void>([this, cfg = *cfg, kickChatroomId] {
+                        this->connectStreamSocket(cfg, kickChatroomId);
+                        if (cfg.provider == "kick") m_lastKickChannel = trim(cfg.kickChannel);
+                        m_streamNeedsReconnect = false;
+                        m_streamRetryAt = {};
+                    });
+                }
+                delay = std::min(cfg->pollInterval, 0.25);
+                co_await arc::sleep(asp::Duration::fromMillis(static_cast<std::uint64_t>(delay * 1000.0)));
+                continue;
+            }
+
+            auto hasStreamConnection = co_await async::waitForMainThread<bool>([this] {
+                return static_cast<bool>(m_streamConnection);
+            });
+            if (hasStreamConnection && *hasStreamConnection)
+                co_await async::waitForMainThread<void>([this] { this->closeStreamSocket(); });
 
             auto fetch = co_await doFetch(*cfg, chatId, pageToken);
 
@@ -1422,6 +2090,21 @@ $on_mod(Loaded) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
     listenForSettingChanges<std::string>("api-key", [](std::string const&) {
+        if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
+    });
+    listenForSettingChanges<std::string>("provider", [](std::string const&) {
+        if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
+    });
+    listenForSettingChanges<std::string>("twitch-channel", [](std::string const&) {
+        if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
+    });
+    listenForSettingChanges<std::string>("twitch-username", [](std::string const&) {
+        if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
+    });
+    listenForSettingChanges<std::string>("twitch-oauth-token", [](std::string const&) {
+        if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
+    });
+    listenForSettingChanges<std::string>("kick-channel", [](std::string const&) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
 }

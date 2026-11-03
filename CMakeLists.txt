@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.25)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if ("${CMAKE_SYSTEM_NAME}" STREQUAL "iOS" OR IOS)
@@ -8,7 +8,7 @@ else()
 endif()
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(LiveyChat VERSION 1.2.2)
+project(LiveyChat VERSION 2.0.0)
 
 # Add all source files inside src (recursively)
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
@@ -26,3 +26,12 @@ add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 # Set up dependencies, resources, and link Geode.
 setup_geode_mod(${PROJECT_NAME})
+
+# Use Geode's current libcurl package for its WebSocket API. Cocos2d's
+# WebSocket import library in Geode v6 does not export its constructor on all
+# platforms, while the libcurl package is already part of the Geode runtime.
+include("$ENV{GEODE_SDK}/loader/DownloadNetLibs.cmake")
+target_compile_definitions(${PROJECT_NAME} PRIVATE CURL_STATICLIB)
+if (WIN32)
+	target_link_libraries(${PROJECT_NAME} bcrypt)
+endif()

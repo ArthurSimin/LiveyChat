@@ -1,17 +1,17 @@
 {
-	"geode": "5.6.1",
+	"geode": "6.0.0-alpha.1",
 	"gd": {
-		"win": "2.2081",
-		"mac": "2.2081",
-		"android": "2.2081",
-		"ios": "2.2081"
+		"win": "2.2091",
+		"mac": "2.2091",
+		"android": "2.2091",
+		"ios": "2.2091"
 	},
 	"id": "liveychat.youtube-chat",
 	"name": "LiveyChat",
-	"version": "v1.2.2",
+	"version": "v2.0.0",
 	"developer": "Simin",
 	"repository": "https://github.com/ArthurSimin/LiveyChat",
-	"description": "Displays live YouTube chat messages in-game, with clickable level IDs.",
+	"description": "Displays live YouTube, Twitch, and KICK chat in-game, with clickable level IDs.",
 	"tags": ["online", "interface", "enhancement"],
 	"settings": {
 		"enabled": {
@@ -31,6 +31,13 @@
 			"name": "Show Status",
 			"description": "Show the connection status text (Connected, errors, ...).",
 			"default": true
+		},
+		"provider": {
+			"type": "string",
+			"name": "Chat Platform",
+			"description": "Choose which live chat to display.",
+			"default": "youtube",
+			"one-of": ["youtube", "twitch", "kick"]
 		},
 		"video-id": {
 			"type": "string",
@@ -52,6 +59,34 @@
 			"description": "A valid API key for the YouTube Data API v3 (required).",
 			"default": "",
 			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+		},
+		"twitch-channel": {
+			"type": "string",
+			"name": "Twitch Channel",
+			"description": "The channel login name to read (for example: twitchdev).",
+			"default": "",
+			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+		},
+		"twitch-username": {
+			"type": "string",
+			"name": "Twitch Login Name",
+			"description": "The Twitch account login associated with your chat:read token.",
+			"default": "",
+			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+		},
+		"twitch-oauth-token": {
+			"type": "string",
+			"name": "Twitch OAuth Token",
+			"description": "A Twitch access token with the chat:read scope. Keep it private.",
+			"default": "",
+			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&'()*+,;=%"
+		},
+		"kick-channel": {
+			"type": "string",
+			"name": "KICK Channel",
+			"description": "The channel slug from kick.com (for example: xqc).",
+			"default": "",
+			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 		},
 		"position": {
 			"type": "string",

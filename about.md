@@ -1,7 +1,7 @@
 # LiveyChat
 
-Displays live YouTube chat messages in-game as a lightweight overlay in the
-corner of your screen.
+Displays live YouTube, Twitch, or KICK chat messages in-game as a lightweight
+overlay in the corner of your screen.
 
 When a chatter's message contains a Geometry Dash level ID (a run of 6+ digits),
 LiveyChat looks it up and replaces it with the clickable level name. IDs that
@@ -10,17 +10,23 @@ page directly in Geometry Dash.
 
 ## Setup
 
-1. Enable the mod and enter a **YouTube Video ID** (the 11-character ID of a
-   live stream) in the mod's settings.
-2. Add a free **YouTube Data API v3** key in the settings.
-3. The overlay will resolve the active live chat for the stream and start
-   fetching messages.
+1. Enable the mod and choose a **Chat Platform** in the mod settings.
+2. For YouTube, enter a live video ID and a free **YouTube Data API v3** key.
+   For Twitch, enter a channel, token-owning login name, and a Twitch token with
+   the `chat:read` scope. For KICK, enter the channel slug (e.g. `xqc`); no
+   login or API key is needed for public chat.
+3. The overlay connects to the selected stream and displays new messages.
 
-Optionally you can paste a raw `activeLiveChatId` into the **Live Chat ID**
+For YouTube, optionally paste a raw `activeLiveChatId` into the **Live Chat ID**
 field to skip the video -> chat resolution step.
 
 ## Notes
 
-- Requires an internet connection and a YouTube Data API v3 key.
-- Polling is rate-limited and asynchronous; it never blocks the game thread.
+- Requires an internet connection. YouTube needs a YouTube Data API v3 key;
+  Twitch needs a `chat:read` token.
+- HTTP polling is rate-limited and asynchronous; it never blocks the game
+  thread. Twitch/KICK use secure WebSocket chat connections.
 - Messages are fetched with the official YouTube Data API v3 (`liveChat/messages`).
+- KICK uses the same public Pusher WebSocket feed as its website because its
+  official chat events require a public webhook server. The website feed is
+  undocumented and may change.
