@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 
 #include <Geode/loader/SettingV3.hpp>
-#include <Geode/loader/GameEvent.hpp>
 #include <Geode/ui/OverlayManager.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
@@ -19,15 +18,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <regex>
-#include <memory>
-#include <cctype>
-#include <condition_variable>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,15 +36,9 @@
 
 using namespace geode::prelude;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-// Overlay geometry ("points"). Width shrinks to fit content; height is dynamic.
 constexpr float kMaxPanelWidth = 360.0f;   // hard cap so very long messages wrap
 constexpr float kMinPanelWidth = 150.0f;
 constexpr float kTextWrapWidth = 320.0f;   // wrap width for message text
-constexpr float kPad           = 10.0f;    // outer padding (default when headers are visible)
 constexpr float kRowGap        = 3.0f;     // vertical gap between message rows
 constexpr float kLineHeight    = 11.0f;    // flow-layout line height
 constexpr float kWordGap       = 4.0f;     // horizontal gap between words/IDs
@@ -55,24 +47,23 @@ constexpr float kScrollDuration = 0.24f;
 static constexpr ccColor3B kValidLevelColor   = { 90, 240, 90 };
 static constexpr ccColor3B kInvalidLevelColor = { 155, 155, 155 };
 
-// Vibrant streamer username color palette (Twitch / Kick / Streamlabs style)
 static const ccColor3B kStreamerColors[] = {
-    { 255, 75, 75 },    // Bright Red
-    { 59, 130, 246 },   // Royal / Dodger Blue
-    { 34, 197, 94 },    // Spring Green
-    { 168, 85, 247 },   // Violet / Purple
-    { 249, 115, 22 },   // Vibrant Orange
-    { 234, 179, 8 },    // Amber / Gold
-    { 6, 182, 212 },    // Cyan / Teal
-    { 132, 204, 22 },   // Lime Green
-    { 236, 72, 153 },   // Hot Pink
-    { 56, 189, 248 },   // Sky Blue
-    { 234, 88, 12 },    // Deep Orange
-    { 16, 185, 129 },   // Emerald / Mint
-    { 192, 132, 252 },  // Lavender
-    { 244, 63, 94 },    // Rose
-    { 20, 184, 166 },   // Dark Teal
-    { 250, 204, 21 },   // Yellow
+    { 255, 75, 75 },
+    { 59, 130, 246 },
+    { 34, 197, 94 },
+    { 168, 85, 247 },
+    { 249, 115, 22 },
+    { 234, 179, 8 },
+    { 6, 182, 212 },
+    { 132, 204, 22 },
+    { 236, 72, 153 },
+    { 56, 189, 248 },
+    { 234, 88, 12 },
+    { 16, 185, 129 },
+    { 192, 132, 252 },
+    { 244, 63, 94 },
+    { 20, 184, 166 },
+    { 250, 204, 21 },
 };
 
 static ccColor3B getAuthorColor(std::string const& author) {
@@ -84,24 +75,22 @@ static ccColor3B getAuthorColor(std::string const& author) {
     return kStreamerColors[hash % count];
 }
 
-// Realistic diffused drop shadow (emulating Photopea / Photoshop external drop shadow blur)
 struct ShadowTap {
     float dx;
     float dy;
     GLubyte opacity;
 };
 
-static const ShadowTap kPhotopeaShadow[] = {
-    {  0.5f, -1.2f,  90 }, // Core center shadow (120° light angle)
-    {  0.5f, -0.6f,  45 }, // Up feather
-    {  0.5f, -1.8f,  45 }, // Down feather
-    { -0.1f, -1.2f,  45 }, // Left feather
-    {  1.1f, -1.2f,  45 }, // Right feather
-    {  1.0f, -1.7f,  30 }, // Down-right diagonal feather
-    {  0.0f, -1.7f,  30 }, // Down-left diagonal feather
+static const ShadowTap kShadowTaps[] = {
+    {  0.5f, -1.2f,  90 },
+    {  0.5f, -0.6f,  45 },
+    {  0.5f, -1.8f,  45 },
+    { -0.1f, -1.2f,  45 },
+    {  1.1f, -1.2f,  45 },
+    {  1.0f, -1.7f,  30 },
+    {  0.0f, -1.7f,  30 },
 };
 
-// Creates a natural clean text label with a realistic blurred external drop shadow
 static CCNode* createShadowedLabel(
     std::string const& text,
     const char* font,
@@ -116,8 +105,7 @@ static CCNode* createShadowedLabel(
     auto* container = CCNode::create();
     container->ignoreAnchorPointForPosition(false);
 
-    // Realistic diffused drop shadow taps (soft Gaussian-like falloff)
-    for (auto const& tap : kPhotopeaShadow) {
+    for (auto const& tap : kShadowTaps) {
         auto* shadow = CCLabelBMFont::create(text.c_str(), font);
         shadow->setScale(scale);
         shadow->setColor(ccc3(0, 0, 0));
@@ -128,7 +116,6 @@ static CCNode* createShadowedLabel(
         if (outFadeLabels) outFadeLabels->push_back(shadow);
     }
 
-    // Main text label (clean, crisp, natural font weight - no artificial bold)
     auto* base = CCLabelBMFont::create(text.c_str(), font);
     base->setScale(scale);
     base->setColor(color);
@@ -154,16 +141,8 @@ static CCNode* createShadowedLabel(
     return container;
 }
 
-// Regex used to detect candidate level IDs inside a chat message.
-// Matches a run of digits (optionally separated by commas, since people insert
-// commas to dodge chat filters), starting and ending with a digit. Results are
-// then validated: commas are stripped and only 6+ digit numbers count as IDs
-// (so "100%", "1,234 likes", etc. are ignored).
+// Level IDs may contain commas inserted to bypass chat filters.
 static const std::regex kLevelIDRegex(R"(\b\d[\d,]*\d\b)");
-
-// ---------------------------------------------------------------------------
-// Data types
-// ---------------------------------------------------------------------------
 
 struct ChatMessage {
     std::string id;
@@ -183,11 +162,10 @@ struct FetchResult {
     std::vector<ChatMessage> newMessages;
     std::vector<std::string> deletedMessageIds;
     std::vector<UserBanEvent> bannedUsers;
-    std::string status;     // short human-readable state ("Connected", errors…)
+    std::string status;
     uint64_t suggestedPollIntervalMs = 0;
 };
 
-// A snapshot of config read on the main thread, consumed by network coroutines.
 struct Config {
     std::string provider;
     std::string videoId;
@@ -199,10 +177,6 @@ struct Config {
     std::string kickChannel;
     double pollInterval;
 };
-
-// ---------------------------------------------------------------------------
-// Message tokenization (splits text into words + clickable level IDs)
-// ---------------------------------------------------------------------------
 
 enum class ChatTokenType { Word, LevelID, Newline };
 
@@ -259,7 +233,7 @@ static std::vector<Token> tokenizeMessage(std::string const& text) {
 
         if (stripped.size() >= 6) {
             try {
-                (void)std::stoi(stripped);   // out of int range => not a GD level ID
+                (void)std::stoi(stripped);
                 out.push_back(Token{ChatTokenType::LevelID, stripped});
             }
             catch (std::exception const&) {
@@ -274,10 +248,6 @@ static std::vector<Token> tokenizeMessage(std::string const& text) {
         appendWords(out, text.substr(pos));
     return out;
 }
-
-// ---------------------------------------------------------------------------
-// Configuration (runs on the main thread)
-// ---------------------------------------------------------------------------
 
 Config readConfig() {
     Config c;
@@ -449,17 +419,10 @@ static void parseTwitchFrame(std::string const& frame, std::vector<ChatMessage>&
     }
 }
 
-static std::vector<ChatMessage> parseKickFrame(std::string const& frame) {
+static std::vector<ChatMessage> parseKickMessage(matjson::Value const& root) {
     std::vector<ChatMessage> messages;
-    auto parsed = matjson::parse(frame);
-    if (!parsed || !parsed.unwrap().isObject()) return messages;
-    auto root = parsed.unwrap();
+    if (!root.isObject()) return messages;
     auto event = jsonString(root, "event");
-    if (event == "pusher:ping") {
-        // Kick uses the same application-level Pusher ping/pong protocol.
-        // The socket response is sent by the caller after parsing.
-        return messages;
-    }
     if (event != "App\\Events\\ChatMessageEvent" &&
         event != "App\\Events\\ChatMessageSentEvent" &&
         event != "ChatMessageEvent" && event != "ChatMessageSentEvent") return messages;
@@ -498,39 +461,35 @@ struct StreamConnection {
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
     std::mutex eventsMutex;
-    std::condition_variable eventsChanged;
     std::deque<StreamEvent> events;
     std::string provider;
     std::string channel;
     std::string username;
     std::string oauthToken;
     CURL* curl = nullptr;
-    std::mutex curlMutex;
 };
 
 static void queueStreamEvent(std::shared_ptr<StreamConnection> const& connection,
                              StreamEvent event) {
     std::lock_guard lock(connection->eventsMutex);
     connection->events.push_back(std::move(event));
-    connection->eventsChanged.notify_one();
 }
 
 static bool sendWebSocketText(StreamConnection& connection, std::string const& message) {
     size_t offset = 0;
     auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (offset < message.size() && !connection.stop.load(std::memory_order_relaxed)) {
-        std::lock_guard curlLock(connection.curlMutex);
         if (!connection.curl) return false;
         size_t sent = 0;
         auto result = curl_ws_send(connection.curl, message.data() + offset, message.size() - offset,
                                    &sent, 0, CURLWS_TEXT);
-        offset += sent;
         if (result == CURLE_AGAIN) {
             if (std::chrono::steady_clock::now() >= retryDeadline) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
-        if (result != CURLE_OK) return false;
+        if (result != CURLE_OK || sent == 0) return false;
+        offset += sent;
     }
     return offset == message.size();
 }
@@ -557,10 +516,7 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
         finish();
         return;
     }
-    {
-        std::lock_guard curlLock(connection->curlMutex);
-        connection->curl = curl;
-    }
+    connection->curl = curl;
 
     std::string url;
     curl_slist* headers = nullptr;
@@ -586,10 +542,7 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
         if (!connection->stop.load(std::memory_order_relaxed))
             queueStreamEvent(connection, {{}, fmt::format("{} chat connection failed; reconnecting...",
                 connection->provider == "twitch" ? "Twitch" : "KICK")});
-        {
-            std::lock_guard curlLock(connection->curlMutex);
-            connection->curl = nullptr;
-        }
+        connection->curl = nullptr;
         curl_easy_cleanup(curl);
         finish();
         return;
@@ -602,10 +555,7 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
             sendWebSocketText(*connection, "JOIN #" + connection->channel + "\r\n");
         if (!sent && !connection->stop.load(std::memory_order_relaxed)) {
             queueStreamEvent(connection, {{}, "Twitch chat connection failed; reconnecting..."});
-            {
-                std::lock_guard curlLock(connection->curlMutex);
-                connection->curl = nullptr;
-            }
+            connection->curl = nullptr;
             curl_easy_cleanup(curl);
             finish();
             return;
@@ -622,16 +572,10 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
     while (!connection->stop.load(std::memory_order_relaxed) && !reconnectRequested) {
         size_t received = 0;
         const curl_ws_frame* frameInfo = nullptr;
-        {
-            std::lock_guard curlLock(connection->curlMutex);
-            if (!connection->curl) break;
-            result = curl_ws_recv(connection->curl, buffer.data(), buffer.size(), &received, &frameInfo);
-        }
+        if (!connection->curl) break;
+        result = curl_ws_recv(connection->curl, buffer.data(), buffer.size(), &received, &frameInfo);
         if (result == CURLE_AGAIN) {
-            std::unique_lock eventLock(connection->eventsMutex);
-            connection->eventsChanged.wait_for(eventLock, std::chrono::milliseconds(20), [&] {
-                return connection->stop.load(std::memory_order_relaxed);
-            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
         if (result != CURLE_OK || !frameInfo) break;
@@ -691,7 +635,7 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
                     event.status = "KICK chat subscription failed; reconnecting...";
                     reconnectRequested = true;
                 } else {
-                    event.messages = parseKickFrame(partialMessage);
+                    event.messages = parseKickMessage(root);
                 }
             }
         }
@@ -710,10 +654,7 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
         queueStreamEvent(connection, {{}, fmt::format("{} chat disconnected; reconnecting...",
             connection->provider == "twitch" ? "Twitch" : "KICK"), false, reconnectRequested});
     }
-    {
-        std::lock_guard curlLock(connection->curlMutex);
-        connection->curl = nullptr;
-    }
+    connection->curl = nullptr;
     curl_easy_cleanup(curl);
     finish();
 }
@@ -722,32 +663,26 @@ static void runStreamConnection(std::shared_ptr<StreamConnection> connection) {
 // YouTube Data API v3 helpers (coroutines, run off the main thread)
 // ---------------------------------------------------------------------------
 
-// Extracts a YouTube video ID from any common input form, so users can paste
-// whatever they have copied instead of trimming it manually:
-//   "dQw4w9WgXcQ"
-//   "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-//   "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=120s"
-//   "https://youtu.be/dQw4w9WgXcQ"
-//   "https://www.youtube.com/live/dQw4w9WgXcQ"
+// Accepts a bare video ID or a full YouTube link (watch, youtu.be, live,
+// shorts, embed), so users can paste whatever they have.
 static std::string extractVideoId(std::string input) {
-    // Trim surrounding whitespace.
     size_t b = input.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return "";
     size_t e = input.find_last_not_of(" \t\r\n");
     input = input.substr(b, e - b + 1);
 
-    // Bare ID: no URL characters present; return as-is.
+    // Bare ID: no URL delimiters present.
     if (input.find_first_of("/?&.=") == std::string::npos)
         return input;
 
-    // "<anything>?v=ID" (watch URL, any host).
+    // "?v=ID" query parameter (watch URL, any host).
     if (auto p = input.find("v="); p != std::string::npos) {
         auto start = p + 2;
         auto end = input.find_first_of("&# ", start);
         return input.substr(start, end == std::string::npos ? std::string::npos : end - start);
     }
 
-    // "youtu.be/ID", "/live/ID", "/shorts/ID", "/embed/ID".
+    // Path prefixes: youtu.be/, /live/, /shorts/, /embed/.
     const std::array<std::string_view, 4> prefixes = {
         "youtu.be/", "/live/", "/shorts/", "/embed/"
     };
@@ -900,7 +835,6 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
         }
     }
 
-    // Always advance pagination forward monotonically
     if (root.contains("nextPageToken")) {
         if (auto tok = root["nextPageToken"].asString())
             pageToken = tok.unwrap();
@@ -917,7 +851,6 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
                     type = it["snippet"]["type"].asString().unwrapOr("textMessageEvent");
                 }
 
-                // 1. Message deleted event
                 if (type == "messageDeletedEvent") {
                     if (it.contains("snippet") && it["snippet"].contains("messageDeletedDetails")) {
                         auto const& del = it["snippet"]["messageDeletedDetails"];
@@ -929,7 +862,6 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
                     continue;
                 }
 
-                // 2. Message retracted event
                 if (type == "messageRetractedEvent") {
                     if (it.contains("snippet") && it["snippet"].contains("messageRetractedDetails")) {
                         auto const& ret = it["snippet"]["messageRetractedDetails"];
@@ -941,7 +873,6 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
                     continue;
                 }
 
-                // 3. User banned / hidden event
                 if (type == "userBannedEvent") {
                     if (it.contains("snippet") && it["snippet"].contains("userBannedDetails")) {
                         auto const& ban = it["snippet"]["userBannedDetails"];
@@ -961,7 +892,6 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
                     continue;
                 }
 
-                // Standard message
                 ChatMessage msg;
                 msg.id = itemId;
                 if (it.contains("snippet") && it["snippet"].contains("publishedAt"))
@@ -1000,7 +930,7 @@ static arc::Future<Result<FetchResult, std::string>> fetchChatMessages(
 static arc::Future<FetchResult> doFetch(Config const& cfg, std::string& chatId, std::string& pageToken) {
     FetchResult out;
 
-    // Resolve the active chat id on first run only (or if it changed).
+    // Resolve the chat id once per polling session.
     if (chatId.empty()) {
         chatId = cfg.chatId;
         if (chatId.empty()) {
@@ -1053,7 +983,6 @@ public:
     void relayout();
     void restartPolling();
 
-    // LevelManagerDelegate: called when the requested level's metadata arrives.
     void loadLevelsFinished(cocos2d::CCArray* levels, char const* key) override;
     void loadLevelsFailed(char const* key) override;
     void loadLevelsFinished(cocos2d::CCArray* levels, char const* key, int type) override;
@@ -1123,7 +1052,7 @@ private:
     CCLabelBMFont* m_status = nullptr;
     CCNode* m_content       = nullptr;
 
-    std::vector<RowEntry> m_rows;   // oldest at front (top), newest at back (bottom)
+    std::vector<RowEntry> m_rows;   // oldest first; row order matches top-to-bottom
     std::unordered_map<std::string, std::string> m_bannedChannelIds;
     std::unordered_map<std::string, std::string> m_bannedUserNames;
     std::unordered_set<std::string> m_seenMessageIds;
@@ -1173,8 +1102,6 @@ bool LiveyChatOverlay::init() {
     if (!CCLayer::init())
         return false;
 
-    // Keep the layer anchored at its bottom-left corner; we position it
-    // manually per the "position" setting so all four corners work.
     this->setAnchorPoint(ccp(0.0f, 0.0f));
 
     m_bg = CCLayerColor::create(ccc4(0, 0, 0, 140), kMaxPanelWidth, 100.0f);
@@ -1205,7 +1132,6 @@ void LiveyChatOverlay::connectStreamSocket(Config const& cfg, int64_t kickChatro
     this->closeStreamSocket();
     m_streamProvider = cfg.provider;
 
-    std::string url;
     if (cfg.provider == "twitch") {
         m_streamChannel = normalizeTwitchLogin(cfg.twitchChannel);
         m_twitchUsername = normalizeTwitchLogin(cfg.twitchUsername);
@@ -1478,7 +1404,7 @@ void LiveyChatOverlay::handleFetchResult(FetchResult const& f) {
     bool changed = false;
     std::vector<RowEntry> rowsToAnimateOut;
 
-    // 1. Remove deleted messages by message ID
+    // Remove messages deleted or retracted by moderation.
     for (auto const& delId : f.deletedMessageIds) {
         auto it = std::find_if(m_rows.begin(), m_rows.end(), [&](RowEntry const& r) {
             return !r.messageId.empty() && r.messageId == delId;
@@ -1493,7 +1419,7 @@ void LiveyChatOverlay::handleFetchResult(FetchResult const& f) {
         }
     }
 
-    // 2. Remember ban events and immediately purge the user's visible messages.
+    // Record ban events, then purge that user's visible rows.
     for (auto const& ban : f.bannedUsers) {
         if (!ban.channelId.empty()) m_bannedChannelIds[ban.channelId] = ban.publishedAt;
         if (!ban.userName.empty()) m_bannedUserNames[ban.userName] = ban.publishedAt;
@@ -1516,14 +1442,12 @@ void LiveyChatOverlay::handleFetchResult(FetchResult const& f) {
         }
     }
 
-    // 3. Add new messages (deduplicated against all previously seen messages)
     int64_t maxRaw = Mod::get()->getSettingValue<int64_t>("max-messages");
     int maxMsgs = static_cast<int>(std::clamp<int64_t>(maxRaw, 1, 20));
 
     for (auto const& message : f.newMessages) {
-        // An incoming message newer than its ban event means the user is
-        // allowed to post again. This also clears stale mute state for users
-        // unmuted by a moderator or Nightbot.
+        // A message newer than the ban means the user can post again (timeout
+        // expired or it was lifted).
         auto isStillBanned = [&](auto& bannedUsers, std::string const& key) {
             if (key.empty()) return false;
             auto it = bannedUsers.find(key);
@@ -1540,7 +1464,7 @@ void LiveyChatOverlay::handleFetchResult(FetchResult const& f) {
             continue;
         }
 
-        // Prevent duplicate or previously seen messages from ever re-appearing
+        // Skip messages that were already displayed or purged.
         if (!message.id.empty()) {
             if (m_seenMessageIds.count(message.id)) continue;
             m_seenMessageIds.insert(message.id);
@@ -1563,7 +1487,7 @@ void LiveyChatOverlay::handleFetchResult(FetchResult const& f) {
         changed = true;
     }
 
-    // 4. Enforce max-messages (oldest at top are removed first)
+    // Enforce max-messages; the oldest visible rows leave first.
     while (static_cast<int>(m_rows.size()) > maxMsgs) {
         auto oldest = std::move(m_rows.front());
         m_rows.erase(m_rows.begin());
@@ -1617,7 +1541,7 @@ CCNode* LiveyChatOverlay::buildMessageRow(
     RowLine currentLine;
     float curX = 0.0f;
 
-    // 1. Author (colored according to username, Streamlabs Clean style: no colon)
+    // Author name first, colored per username.
     float authorW = 0.0f, authorH = 0.0f;
     ccColor3B authorColor = getAuthorColor(message.author);
     auto* authorNode = createShadowedLabel(
@@ -1628,7 +1552,7 @@ CCNode* LiveyChatOverlay::buildMessageRow(
     curX += authorW + kWordGap;
     currentLine.width = curX;
 
-    // 2. Message tokens (clean white text, clickable green level IDs with realistic shadow)
+    // Then message text; level IDs become clickable items.
     for (auto const& tok : tokenizeMessage(message.text)) {
         if (tok.type == ChatTokenType::Newline) {
             lines.push_back(std::move(currentLine));
@@ -1697,7 +1621,6 @@ CCNode* LiveyChatOverlay::buildMessageRow(
     row->addChild(menu);
 
     for (size_t lineIdx = 0; lineIdx < numLines; ++lineIdx) {
-        // lineIdx 0 is top line; lineIdx (numLines - 1) is bottom line
         float lineBottom = rowH - static_cast<float>(lineIdx + 1) * kLineHeight;
         for (auto const& item : lines[lineIdx].items) {
             if (item.isMenuItem) {
@@ -1748,8 +1671,7 @@ void LiveyChatOverlay::relayout() {
     bool statusVisible = m_status && m_status->isVisible();
     bool hasHeaders    = titleVisible || statusVisible;
 
-    // When all headers are disabled and there are no messages,
-    // collapse completely and hide the background (eliminates awkward empty box)
+    // Without headers or messages there is nothing to draw; hide the panel.
     if (!hasHeaders && m_rows.empty()) {
         this->setContentSize(CCSize(0.0f, 0.0f));
         if (m_bg) {
@@ -1764,13 +1686,11 @@ void LiveyChatOverlay::relayout() {
         m_bg->setVisible(true);
     }
 
-    // Streamlabs style: tight, clean vertical padding when headers are hidden
     float padTop    = hasHeaders ? 6.0f : 4.0f;
     float padBottom = hasHeaders ? 6.0f : 4.0f;
     float padLeft   = hasHeaders ? 8.0f : 6.0f;
     float padRight  = hasHeaders ? 8.0f : 6.0f;
 
-    // Compute total content height dynamically based on each row's actual height
     float contentH = 0.0f;
     float maxRowW = 0.0f;
     for (size_t i = 0; i < m_rows.size(); ++i) {
@@ -1783,9 +1703,7 @@ void LiveyChatOverlay::relayout() {
         maxRowW = std::max(maxRowW, rw);
     }
 
-    // Stack rows from top to bottom:
-    // m_rows[0] is oldest (at the top)
-    // m_rows.back() is newest (at the bottom)
+    // Stack rows top-to-bottom, oldest first.
     float curY = contentH;
     for (auto& entry : m_rows) {
         float rh = entry.node->getContentSize().height;
@@ -1825,7 +1743,6 @@ void LiveyChatOverlay::relayout() {
     if (m_bg)
         m_bg->setContentSize(CCSize(panelW, totalH));
 
-    // Position header elements from the top down.
     float top = totalH - padTop;
     if (titleVisible) {
         m_title->setPosition(ccp(padLeft, top));
