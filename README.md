@@ -7,6 +7,16 @@ against the level service: valid IDs show the level name, while IDs that do not
 resolve stay as gray numbers. Clicking a valid name opens its level page
 in-game.
 
+## Changelog (v2.0.1)
+
+- Clicking a chat level while playing now leaves the level first and opens the
+  level page from the menu. Previously the page was pushed on top of the
+  running level, which could crash the game when leaving the level.
+- Clicking a chat level in the level editor now opens it after you leave the
+  editor, instead of pushing a page over the editor.
+- Level pages are never opened during loading screens or scene transitions.
+- Repeated clicks on the same level no longer open duplicate level pages.
+
 ## Changelog (v2.0.0)
 
 - Migrated mod compatibility to Geode v6 and Geometry Dash 2.2091.
@@ -28,7 +38,8 @@ in-game.
   get around chat filters (`146,175,134` or `1,4,6,1,7,5,1,3,4`). The commas
   are stripped and the number becomes clickable.
 - **Click-to-open** - clicking a valid level name opens that level's page in
-  Geometry Dash.
+  Geometry Dash. While playing or editing, LiveyChat gets back to a menu
+  safely first instead of breaking the game.
 - **Level-ID validation** - confirmed missing IDs stay gray. Network failures
   get one retry and are not cached as invalid, so a later mention can retry.
 - **Fully asynchronous** - chat fetching runs off the game thread, so nothing
@@ -181,7 +192,9 @@ settings. Choose one chat platform at a time. The available settings are:
 3. The overlay appears and its status line reports the connection state.
 4. New messages scroll in. A detected ID starts as a gray number; if it
    resolves, it changes to the green level name. Missing IDs stay gray numbers.
-5. Click a resolved level name to open its page.
+5. Click a resolved level name to open its page. While you are playing a
+   level it leaves the level first, and in the editor it opens the page after
+   you leave the editor, so the game never breaks.
 
 ---
 

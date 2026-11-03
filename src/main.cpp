@@ -4,6 +4,7 @@
 #include <Geode/ui/OverlayManager.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
+#include <Geode/utils/cocos.hpp>
 #include <arc/time/Sleep.hpp>
 #include <curl/curl.h>
 #include <curl/websockets.h>
@@ -14,6 +15,9 @@
 #include <Geode/binding/GJSearchObject.hpp>
 #include <Geode/binding/GameLevelManager.hpp>
 #include <Geode/binding/LevelManagerDelegate.hpp>
+#include <Geode/binding/LevelEditorLayer.hpp>
+#include <Geode/binding/LoadingLayer.hpp>
+#include <Geode/binding/PlayLayer.hpp>
 
 #include <algorithm>
 #include <array>
@@ -969,6 +973,20 @@ static arc::Future<FetchResult> doFetch(Config const& cfg, std::string& chatId, 
 // The overlay
 // ---------------------------------------------------------------------------
 
+// Level pages are pushed as new scenes, which is only safe from menu-like
+// scenes; gameplay, the editor and loading screens must be left first.
+static bool isSafeToPushLevelPage() {
+    if (PlayLayer::get() || LevelEditorLayer::get()) return false;
+
+    auto* scene = CCDirector::sharedDirector()->getRunningScene();
+    if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) return false;
+
+    for (auto* child : scene->getChildrenExt()) {
+        if (typeinfo_cast<LoadingLayer*>(child)) return false;
+    }
+    return true;
+}
+
 class LiveyChatOverlay : public CCLayer, public LevelManagerDelegate {
 public:
     static LiveyChatOverlay* create();
@@ -990,6 +1008,7 @@ public:
 
 private:
     bool init() override;
+    void update(float dt) override;
 
     // Networking -----------------------------------------------------------
     void startPolling();
@@ -1064,6 +1083,10 @@ private:
     std::string m_activeLevelRequestKey;
     bool m_animateRowsOnRelayout = false;
 
+    // Level page opens clicked while the game is busy (playing, editor, ...).
+    int m_pendingLevelToOpen = 0;
+    std::chrono::steady_clock::time_point m_pendingLevelDeadline{};
+
     LevelManagerDelegate* m_prevManagerDelegate = nullptr;
 
     arc::TaskHandle<void> m_pollTask;
@@ -1124,8 +1147,31 @@ bool LiveyChatOverlay::init() {
 
     this->applyOpacity();
     this->applyVisibilityFlags();
+    this->scheduleUpdate();
 
     return true;
+}
+
+void LiveyChatOverlay::update(float) {
+    if (m_pendingLevelToOpen == 0) return;
+
+    if (!isSafeToPushLevelPage()) {
+        m_pendingLevelDeadline = {};
+        return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (m_pendingLevelDeadline == std::chrono::steady_clock::time_point{}) {
+        // Let the scene that is taking over settle before pushing on top of it.
+        m_pendingLevelDeadline = now + std::chrono::milliseconds(500);
+        return;
+    }
+    if (now < m_pendingLevelDeadline) return;
+
+    auto levelID = m_pendingLevelToOpen;
+    m_pendingLevelToOpen = 0;
+    m_pendingLevelDeadline = {};
+    this->openLevel(levelID);
 }
 
 void LiveyChatOverlay::connectStreamSocket(Config const& cfg, int64_t kickChatroomId) {
@@ -1856,6 +1902,45 @@ void LiveyChatOverlay::finishLevelRequest() {
 }
 
 void LiveyChatOverlay::openLevel(int levelID) {
+    // Pushing a level page over gameplay corrupts the scene stack, so leave
+    // the level first and open the page once we are back at a menu.
+    if (auto* playLayer = PlayLayer::get()) {
+        bool alreadyLeaving = m_pendingLevelToOpen != 0;
+        m_pendingLevelToOpen = levelID;
+        m_pendingLevelDeadline = {};
+        if (playLayer->m_isPaused) {
+            this->setStatus("Exit the level to open the level from chat.");
+        } else if (!alreadyLeaving) {
+            this->setStatus("Leaving the level to open the chat level...");
+            playLayer->onQuit();
+        }
+        return;
+    }
+
+    if (LevelEditorLayer::get()) {
+        m_pendingLevelToOpen = levelID;
+        m_pendingLevelDeadline = {};
+        this->setStatus("Leave the editor to open the level from chat.");
+        return;
+    }
+
+    if (!isSafeToPushLevelPage()) {
+        this->setStatus("Wait for the game to finish loading, then try again.");
+        return;
+    }
+
+    // Ignore repeated clicks for a level that is already being opened.
+    if (m_activeLevelRequest && m_activeLevelRequest->levelID == levelID &&
+        m_activeLevelRequest->openLevelWhenLoaded) {
+        return;
+    }
+    bool alreadyQueued = std::any_of(
+        m_levelRequestQueue.begin(), m_levelRequestQueue.end(),
+        [&](LevelRequest const& request) {
+            return request.levelID == levelID && request.openLevelWhenLoaded;
+        });
+    if (alreadyQueued) return;
+
     // Put user clicks ahead of background validation requests.
     m_levelRequestQueue.push_front(LevelRequest{ levelID, true, 0 });
     this->startNextLevelRequest();

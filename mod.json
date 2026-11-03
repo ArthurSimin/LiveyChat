@@ -8,7 +8,7 @@
 	},
 	"id": "liveychat.youtube-chat",
 	"name": "LiveyChat",
-	"version": "v2.0.0",
+	"version": "v2.0.1",
 	"developer": "Simin",
 	"repository": "https://github.com/ArthurSimin/LiveyChat",
 	"description": "Displays live YouTube, Twitch, and KICK chat in-game, with clickable level IDs.",
