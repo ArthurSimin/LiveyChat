@@ -20,6 +20,9 @@ page directly in Geometry Dash.
 For YouTube, optionally paste a raw `activeLiveChatId` into the **Live Chat ID**
 field to skip the video -> chat resolution step.
 
+The API key and Twitch token fields are masked in the settings menu, so the
+stored credentials are not shown on screen.
+
 ## Notes
 
 - Requires an internet connection. YouTube needs a YouTube Data API v3 key;

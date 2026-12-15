@@ -1,5 +1,5 @@
 {
-	"geode": "6.0.0-alpha.1",
+	"geode": "6.1.0",
 	"gd": {
 		"win": "2.2091",
 		"mac": "2.2091",
@@ -8,7 +8,7 @@
 	},
 	"id": "liveychat.youtube-chat",
 	"name": "LiveyChat",
-	"version": "v2.0.1",
+	"version": "v2.0.2",
 	"developer": "Simin",
 	"repository": "https://github.com/ArthurSimin/LiveyChat",
 	"description": "Displays live YouTube, Twitch, and KICK chat in-game, with clickable level IDs.",
@@ -54,9 +54,9 @@
 			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._="
 		},
 		"api-key": {
-			"type": "string",
+			"type": "custom:secret-string",
 			"name": "YouTube Data API Key",
-			"description": "A valid API key for the YouTube Data API v3 (required).",
+			"description": "A valid API key for the YouTube Data API v3 (required). The value is hidden in this menu.",
 			"default": "",
 			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 		},
@@ -75,9 +75,9 @@
 			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 		},
 		"twitch-oauth-token": {
-			"type": "string",
+			"type": "custom:secret-string",
 			"name": "Twitch OAuth Token",
-			"description": "A Twitch access token with the chat:read scope. Keep it private.",
+			"description": "A Twitch access token with the chat:read scope. The value is hidden in this menu.",
 			"default": "",
 			"filter": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&'()*+,;=%"
 		},

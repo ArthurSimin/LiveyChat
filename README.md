@@ -7,6 +7,13 @@ against the level service: valid IDs show the level name, while IDs that do not
 resolve stay as gray numbers. Clicking a valid name opens its level page
 in-game.
 
+## Changelog (v2.0.2)
+
+- Updated the mod to stable **Geode 6.1.0** (leaving the v6 alpha line).
+- The **YouTube Data API Key** is now masked in the settings menu: the field
+  shows dots instead of the stored key.
+- The **Twitch OAuth Token** uses the same masked field.
+
 ## Changelog (v2.0.1)
 
 - Clicking a chat level while playing now leaves the level first and opens the
@@ -65,7 +72,7 @@ in-game.
 ## Requirements
 
 - Geometry Dash **2.2091** or later.
-- [Geode](https://geode-sdk.org/install) **v6.x** installed and working.
+- [Geode](https://geode-sdk.org/install) **6.1.0** or later installed and working.
 - An internet connection.
 - Setup credentials depend on the provider: YouTube API key, Twitch chat token,
   or KICK channel slug.

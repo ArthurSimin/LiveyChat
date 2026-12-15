@@ -1,5 +1,7 @@
 #include <Geode/Geode.hpp>
 
+#include "SecretSetting.hpp"
+
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/ui/OverlayManager.hpp>
 #include <Geode/utils/web.hpp>
@@ -39,6 +41,7 @@
 #include <vector>
 
 using namespace geode::prelude;
+using liveychat::SecretString;
 
 constexpr float kMaxPanelWidth = 360.0f;   // hard cap so very long messages wrap
 constexpr float kMinPanelWidth = 150.0f;
@@ -253,15 +256,19 @@ static std::vector<Token> tokenizeMessage(std::string const& text) {
     return out;
 }
 
+static std::string readSecretSetting(std::string_view key) {
+    return Mod::get()->getSettingValue<SecretString>(key).value;
+}
+
 Config readConfig() {
     Config c;
     c.provider     = Mod::get()->getSettingValue<std::string>("provider");
     c.videoId      = Mod::get()->getSettingValue<std::string>("video-id");
     c.chatId       = Mod::get()->getSettingValue<std::string>("chat-id");
-    c.apiKey       = Mod::get()->getSettingValue<std::string>("api-key");
+    c.apiKey       = readSecretSetting("api-key");
     c.twitchChannel = Mod::get()->getSettingValue<std::string>("twitch-channel");
     c.twitchUsername = Mod::get()->getSettingValue<std::string>("twitch-username");
-    c.twitchOAuthToken = Mod::get()->getSettingValue<std::string>("twitch-oauth-token");
+    c.twitchOAuthToken = readSecretSetting("twitch-oauth-token");
     c.kickChannel  = Mod::get()->getSettingValue<std::string>("kick-channel");
     c.pollInterval = Mod::get()->getSettingValue<double>("poll-interval");
     return c;
@@ -770,7 +777,7 @@ static arc::Future<Result<int64_t, std::string>> resolveKickChatroom(Config cons
     web::WebRequest req;
     auto res = co_await req.header("Origin", "https://kick.com")
         .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(std::chrono::seconds(20))
+        .timeout(asp::Duration::fromSecs(20))
         .get(url);
     if (!res.ok())
         co_return Err(fmt::format("KICK channel lookup failed (HTTP {}).", res.code()));
@@ -2059,6 +2066,12 @@ void LiveyChatOverlay::removeAnimatedRow(CCNode* node) {
 // ---------------------------------------------------------------------------
 
 $on_mod(Loaded) {
+    // The masked settings use a custom type, so it must be registered before
+    // the overlay reads the saved API key / OAuth token.
+    if (auto res = liveychat::registerSecretSettingType(); !res) {
+        log::error("LiveyChat: failed to register the secret setting type: {}", res.unwrapErr());
+    }
+
     auto* overlay = LiveyChatOverlay::create();
     OverlayManager::get()->addChild(overlay);
 
@@ -2091,7 +2104,7 @@ $on_mod(Loaded) {
     listenForSettingChanges<std::string>("chat-id", [](std::string const&) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
-    listenForSettingChanges<std::string>("api-key", [](std::string const&) {
+    listenForSettingChanges<SecretString>("api-key", [](SecretString const&) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
     listenForSettingChanges<std::string>("provider", [](std::string const&) {
@@ -2103,7 +2116,7 @@ $on_mod(Loaded) {
     listenForSettingChanges<std::string>("twitch-username", [](std::string const&) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
-    listenForSettingChanges<std::string>("twitch-oauth-token", [](std::string const&) {
+    listenForSettingChanges<SecretString>("twitch-oauth-token", [](SecretString const&) {
         if (auto* o = LiveyChatOverlay::get()) o->restartPolling();
     });
     listenForSettingChanges<std::string>("kick-channel", [](std::string const&) {
